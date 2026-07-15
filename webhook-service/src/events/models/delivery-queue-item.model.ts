@@ -1,4 +1,5 @@
-export type DeliveryStatus = 'pending' | 'delivered' | 'failed' | 'exhausted';
+export const DELIVERY_STATUSES = ['pending', 'delivered', 'failed', 'exhausted'] as const;
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
 
 export interface DeliveryQueueItem {
   id: string;
