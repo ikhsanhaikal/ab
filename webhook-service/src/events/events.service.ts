@@ -1,42 +1,38 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { SubscriptionsStore } from './subscriptions.store';
+import { EventRecordsStore } from './event-records.store';
+import { DeliveriesStore } from './deliveries.store';
 import { RegisterSubscriptionDto } from './dto/register-subscription.dto';
 import { UnsubscribeDto } from './dto/unsubscribe.dto';
 import { PublishEventDto } from './dto/publish-event.dto';
 import { Subscription } from './models/subscription.model';
+import { DeliveryQueueItem, DeliveryStatus } from './models/delivery-queue-item.model';
 
 export interface RegisterResult {
   registered: Subscription[];
   skipped: string[];
 }
 
-export interface PublishResultItem {
-  url: string;
-  status: 'delivered' | 'failed';
-  httpStatus?: number;
-  error?: string;
-}
-
 export interface PublishResult {
+  eventId: string;
   eventType: string;
-  matchedSubscriptions: number;
-  results: PublishResultItem[];
+  queuedDeliveries: number;
 }
-
-const DELIVERY_TIMEOUT_MS = 5000;
 
 @Injectable()
 export class EventsService {
-  private readonly logger = new Logger(EventsService.name);
-
-  constructor(private readonly store: SubscriptionsStore) {}
+  constructor(
+    private readonly subscriptions: SubscriptionsStore,
+    private readonly eventRecords: EventRecordsStore,
+    private readonly deliveries: DeliveriesStore,
+  ) {}
 
   register(dto: RegisterSubscriptionDto): RegisterResult {
     const registered: Subscription[] = [];
     const skipped: string[] = [];
 
     for (const eventType of dto.events) {
-      const { subscription, isNew } = this.store.add(dto.url, eventType);
+      const { subscription, isNew } = this.subscriptions.add(dto.url, eventType);
       if (isNew) {
         registered.push(subscription);
       } else {
@@ -49,63 +45,54 @@ export class EventsService {
 
   unsubscribe(dto: UnsubscribeDto): { removed: number } {
     if (!dto.events || dto.events.length === 0) {
-      return { removed: this.store.removeAllForUrl(dto.url) };
+      return { removed: this.subscriptions.removeAllForUrl(dto.url) };
     }
 
     let removed = 0;
     for (const eventType of dto.events) {
-      if (this.store.remove(dto.url, eventType)) {
+      if (this.subscriptions.remove(dto.url, eventType)) {
         removed++;
       }
     }
     return { removed };
   }
 
-  async publish(dto: PublishEventDto): Promise<PublishResult> {
-    const subscribers = this.store.findByEventType(dto.eventType);
+  publish(dto: PublishEventDto): PublishResult {
+    const event = this.eventRecords.create(dto.eventType, dto.payload);
+    const subscribers = this.subscriptions.findByEventType(dto.eventType);
 
-    const results = await Promise.all(
-      subscribers.map((sub) => this.deliver(sub, dto)),
-    );
+    for (const sub of subscribers) {
+      this.deliveries.create(event.id, event.eventType, event.payload, sub.url);
+    }
 
     return {
-      eventType: dto.eventType,
-      matchedSubscriptions: subscribers.length,
-      results,
+      eventId: event.id,
+      eventType: event.eventType,
+      queuedDeliveries: subscribers.length,
     };
   }
 
-  private async deliver(
-    sub: Subscription,
-    dto: PublishEventDto,
-  ): Promise<PublishResultItem> {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), DELIVERY_TIMEOUT_MS);
-
-    try {
-      const res = await fetch(sub.url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          eventType: dto.eventType,
-          payload: dto.payload,
-        }),
-        signal: controller.signal,
-      });
-
-      if (res.ok) {
-        return { url: sub.url, status: 'delivered', httpStatus: res.status };
-      }
-      return { url: sub.url, status: 'failed', httpStatus: res.status };
-    } catch (err) {
-      this.logger.warn(`Delivery to ${sub.url} failed: ${err.message}`);
-      return { url: sub.url, status: 'failed', error: err.message };
-    } finally {
-      clearTimeout(timeout);
-    }
+  list(): Subscription[] {
+    return this.subscriptions.all();
   }
 
-  list(): Subscription[] {
-    return this.store.all();
+  listDeliveries(filter?: { status?: DeliveryStatus; eventType?: string }): DeliveryQueueItem[] {
+    return this.deliveries.all(filter);
+  }
+
+  getDelivery(id: string): DeliveryQueueItem {
+    const item = this.deliveries.find(id);
+    if (!item) throw new NotFoundException(`Delivery ${id} not found`);
+    return item;
+  }
+
+  resendDelivery(id: string): DeliveryQueueItem {
+    const item = this.getDelivery(id);
+    item.status = 'pending';
+    item.attemptCount = 0;
+    item.nextRetryAt = new Date().toISOString();
+    item.lastError = null;
+    this.deliveries.save(item);
+    return item;
   }
 }

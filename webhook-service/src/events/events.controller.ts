@@ -1,9 +1,10 @@
-import { Body, Controller, Delete, Get, HttpCode, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { EventsService } from './events.service';
 import { RegisterSubscriptionDto } from './dto/register-subscription.dto';
 import { UnsubscribeDto } from './dto/unsubscribe.dto';
 import { PublishEventDto } from './dto/publish-event.dto';
+import { DeliveryStatus } from './models/delivery-queue-item.model';
 
 @ApiTags('events')
 @Controller('events')
@@ -24,7 +25,9 @@ export class EventsController {
   }
 
   @Post('publish')
-  @ApiOperation({ summary: 'Simulate an event firing and fan it out to subscribers' })
+  @ApiOperation({
+    summary: 'Simulate an event firing — queues a delivery per subscriber, worker sends them async',
+  })
   publish(@Body() dto: PublishEventDto) {
     return this.eventsService.publish(dto);
   }
@@ -33,5 +36,29 @@ export class EventsController {
   @ApiOperation({ summary: 'List all current subscriptions' })
   list() {
     return this.eventsService.list();
+  }
+}
+
+@ApiTags('deliveries')
+@Controller('deliveries')
+export class DeliveriesController {
+  constructor(private readonly eventsService: EventsService) {}
+
+  @Get()
+  @ApiOperation({ summary: 'List delivery attempts, optionally filtered by status/eventType' })
+  list(@Query('status') status?: DeliveryStatus, @Query('eventType') eventType?: string) {
+    return this.eventsService.listDeliveries({ status, eventType });
+  }
+
+  @Get(':id')
+  @ApiOperation({ summary: 'Get one delivery record, including attempt history fields' })
+  get(@Param('id') id: string) {
+    return this.eventsService.getDelivery(id);
+  }
+
+  @Post(':id/resend')
+  @ApiOperation({ summary: 'Manually re-arm an exhausted (or still-failing) delivery for another push attempt' })
+  resend(@Param('id') id: string) {
+    return this.eventsService.resendDelivery(id);
   }
 }
